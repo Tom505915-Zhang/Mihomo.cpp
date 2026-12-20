@@ -385,10 +385,17 @@ struct Codec {
 };
 } // namespace ss
 
+#ifdef RIPPLE_QUIC
+extern "C" void RippleCloseQUIC(void*);
+extern "C" int RippleQUIC(const char*,const char*,const char*,const char*,const char*,
+                          const char*,const char*,const char*,void*);
+#endif
+
 struct Node {
     string type;
     Target server;
     string user, pass, id, sni, path, wsHost;
+    string obfs{}, congestion{};
 };
 struct Group {
     string type;
@@ -453,6 +460,40 @@ void addItem(Config &c, string sec, Fields f) {
     check(!n.empty() && n != "*" && !c.known(n), "invalid or duplicate name");
     if (sec == "proxies") {
         Node a{t, {validHost(get("server")), num(get("port"))}, "", "", "", "", "", ""};
+        if (t == "hysteria2" || t == "hy2" || t == "tuic") {
+#ifndef RIPPLE_QUIC
+            throw runtime_error("requires a RIPPLE_QUIC build");
+#else
+            if (t == "hy2") a.type = "hysteria2";
+            a.sni = f.count("sni") ? validHost(get("sni")) : a.server.host;
+            a.pass = get("password");
+            check(!a.pass.empty(), "missing QUIC password");
+            if (f.count("alpn")) {
+                auto alpn = get("alpn");
+                check(alpn == "h3" || alpn == "[h3]", "only h3 ALPN supported");
+            }
+            if (f.count("skip-cert-verify"))
+                check(get("skip-cert-verify") == "false", "certificate validation required");
+            if (t == "tuic") {
+                a.id = get("uuid");
+                uuid(a.id);
+                a.congestion = get("congestion-controller");
+                check(a.congestion.empty() || a.congestion == "bbr" ||
+                      a.congestion == "cubic" || a.congestion == "new_reno", "invalid congestion");
+                if (f.count("udp-relay-mode")) {
+                    auto mode = get("udp-relay-mode");
+                    check(mode == "native" || mode == "quic");
+                }
+            } else if (f.count("obfs")) {
+                check(get("obfs") == "salamander", "unsupported obfs");
+                a.obfs = get("obfs-password");
+                check(!a.obfs.empty(), "missing obfs password");
+            }
+            check(f.empty(), "unsupported QUIC option");
+            c.nodes[n] = std::move(a);
+            return;
+#endif
+        }
         if (t == "trojan" || f.count("tls")) {
             auto flag = get("tls");
             check(flag == "true" || flag == "false" || (t == "trojan" && flag.empty()),
@@ -586,8 +627,12 @@ void subscription(Config &c, string data) {
     if (data.substr(0, 3) == "\xef\xbb\xbf")
         data.erase(0, 3);
     int skipped = 0;
+    map<string,int> rejected;
+    string category;
     auto before = c.nodes.size();
     auto finish = [&] {
+        for (auto &entry : rejected)
+            cerr << entry.first << ": " << entry.second << " skipped\n";
         check(c.nodes.size() > before, "subscription contains no usable nodes");
         if (skipped)
             cerr << "Skipped " << skipped << " unsupported or invalid subscription entries\n";
@@ -660,10 +705,21 @@ void subscription(Config &c, string data) {
         if (line.empty() || line.front() == '#')
             continue;
         try {
+            category.clear();
             check(++count <= 4096 && line.size() < 16384 && line.find('\0') == line.npos);
             auto p = line.find("://");
             check(p != line.npos);
             string type = lower(line.substr(0, p)), s = line.substr(p + 3);
+            bool quic = type == "hy2" || type == "hysteria2" || type == "tuic";
+            if (quic) {
+                category = type == "tuic" ? "TUIC" : "Hysteria2";
+#ifndef RIPPLE_QUIC
+                category += " (build with RIPPLE_QUIC)";
+#else
+                category += " (invalid or unsupported options)";
+#endif
+            } else if (type == "vless" && s.find("security=reality") != s.npos)
+                category = "VLESS REALITY (unsupported)";
             Fields f;
             f["type"] = type;
             auto hash = s.find('#');
@@ -678,7 +734,18 @@ void subscription(Config &c, string data) {
                     auto e = item.find('=');
                     check(e != item.npos);
                     auto k = item.substr(0, e), v = unescape(item.substr(e + 1));
-                    if (k == "type")
+                    if (quic) {
+                        if (k == "insecure" || k == "allowInsecure") {
+                            if (v != "0" && v != "false") {
+                                category = "QUIC (certificate verification required)";
+                                throw runtime_error("insecure");
+                            }
+                        } else if (k == "sni" || k == "alpn" || k == "obfs" || k == "obfs-password")
+                            check(f.emplace(k, v).second);
+                        else if (k == "congestion_control" || k == "udp_relay_mode")
+                            f[k == "congestion_control" ? "congestion-controller" : "udp-relay-mode"] = v;
+                        else throw runtime_error("unsupported QUIC option");
+                    } else if (k == "type")
                         f["network"] = v;
                     else if (k == "path")
                         f["path"] = v;
@@ -707,7 +774,14 @@ void subscription(Config &c, string data) {
             auto t = parseTarget(at == s.npos ? s : s.substr(at + 1));
             f["server"] = t.host;
             f["port"] = to_string(t.port);
-            if (type == "vless")
+            if (type == "tuic") {
+                auto colon = id.find(':');
+                check(colon != id.npos);
+                f["uuid"] = id.substr(0, colon);
+                f["password"] = id.substr(colon+1);
+            } else if (quic)
+                f["password"] = id;
+            else if (type == "vless")
                 f["uuid"] = id;
             else if (type == "trojan")
                 f["password"] = id;
@@ -725,6 +799,7 @@ void subscription(Config &c, string data) {
             check(!c.known(node.first));
             c.nodes.insert(node);
         } catch (exception &) {
+            if (!category.empty()) ++rejected[category];
             ++skipped;
         }
     }
@@ -1531,6 +1606,13 @@ struct Stream {
 } // namespace websocket
 
 struct Flow {
+#ifdef RIPPLE_QUIC
+    Bytes quicToken;
+    ~Flow() {
+        if (!quicToken.empty())
+            RippleCloseQUIC(quicToken.data());
+    }
+#endif
     unique_ptr<websocket::Stream> ws;
     Bytes pushData(Bytes data) {
         if (ws)
@@ -1571,6 +1653,23 @@ struct Flow {
         }
         auto &n = c.nodes.at(name);
         auto &s = n.server;
+#ifdef RIPPLE_QUIC
+        if (n.type == "tuic" || n.type == "hysteria2") {
+            Bytes token(32, 0);
+            int port = RippleQUIC(n.type.c_str(), s.authority().c_str(), n.sni.c_str(),
+                                  n.id.c_str(), n.pass.c_str(), n.obfs.c_str(),
+                                  n.congestion.c_str(), t.authority().c_str(), token.data());
+            check(port > 0, "QUIC connection failed");
+            auto link = dial({"127.0.0.1", port});
+            link.writeAll(token);
+            Reader auth{link};
+            check(auth.byte() == 1);
+            buf[1] = std::move(auth.data);
+            quicToken = std::move(token);
+            remote = std::move(link);
+            return;
+        }
+#endif
         auto peer = dial(s);
         Reader r{peer};
         if (!n.sni.empty() || !n.path.empty()) {

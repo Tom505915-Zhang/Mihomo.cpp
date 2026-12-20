@@ -1,8 +1,49 @@
-# Ripple 0.2 · 单文件 C++17 代理内核
+# Ripple 0.3 · 可选 QUIC 传输
+
+## macOS / Linux 构建增强版
+
+安装 Go 1.25.5 或更高版本和系统 C++17 编译器。macOS 使用 Xcode 命令行工具。第一次构建需要下载 go.mod 锁定的模块。Windows x64 使用 Go、MinGW-w64 GCC 和 PowerShell 执行 ./build-quic.ps1。
+
+~~~sh
+sh build-quic.sh
+./ripple-quic subscription.yaml --check
+./ripple-quic remote.yaml --list
+./ripple-quic remote.yaml --use '节点名称'
+~~~
+
+remote.yaml 需要提前设置 RIPPLE_URL，方法见下方。已有本地订阅时，可把 subscription.yaml 复制为 local.yaml，将 subscription-file 指向实际文件，再把命令中的 remote.yaml 换成 local.yaml。不要把个人订阅覆盖到受版本控制的 nodes.txt。
+
+增强版支持 Hysteria2（hy2 别名）和 TUIC v5 的 TCP 转发。普通版仍只需 Ripple.cpp。增强版把 quic/main.go 和依赖打成静态库再链接进同一可执行文件，无需另装 Go 运行环境。底层使用 UDP 通信，应用端仍只接受 TCP。每条 TCP 连接单独建立 QUIC 会话，经本机一次性认证的回环连接交给事件循环。当前没有跨连接复用，完整 TCP 半关闭语义也未验证。订阅中的 VLESS REALITY 仍不支持。
+
+使用 TLS 1.3 和 h3，验证系统信任链及主机名。需要自签名证书、跳过验证、端口跳跃或特殊 ALPN 的条目不适用。不要通过删除原有安全参数来强行导入节点。可用的简化配置如下，替换为自己的节点后再连接。
+
+~~~yaml
+mode: global
+global: HY
+proxies:
+  - name: HY
+    type: hysteria2
+    server: server.example
+    port: 443
+    password: REPLACE_ME
+    sni: server.example
+  - name: TU
+    type: tuic
+    server: server.example
+    port: 443
+    uuid: 01000000-0000-0000-0000-000000000000
+    password: REPLACE_ME
+    congestion-controller: bbr
+    sni: server.example
+~~~
+
+Linux 上构建后执行 (cd quic && go test -buildvcs=false -count=1 -v .) 可复测本地 QUIC 对端和证书拒绝行为。需要 Python 3 和 openssl。测试对端和客户端使用同一库，未验证第三方节点。增强版依赖 [sing-quic v0.7.1](https://github.com/SagerNet/sing-quic/tree/v0.7.1)（GPL-3.0-or-later），其他依赖见 quic/go.mod 和 go.sum。本次仅提交源码，不附带增强版二进制。
+
+## 普通版
 
 本仓库是独立实现，仅兼容部分 Clash 配置。请先按下方命令编译。Windows MinGW 使用 g++ -std=c++17 -O2 -pthread Ripple.cpp -o ripple.exe -lws2_32 -lbcrypt -lsecur32。
 
-## macOS 快速开始
+### macOS 快速开始
 
 ~~~zsh
 /usr/bin/clang++ -std=c++17 -O2 -pthread Ripple.cpp -o ripple
@@ -20,7 +61,7 @@ remote.yaml 使用系统 TLS 直接请求订阅。只接受 HTTPS 或本机回�
 支持逐行 URI、Base64 URI 列表和简化 YAML 的 proxies 列表。远程规则、管理端口和 TUN 设置不会生效。订阅内不支持的条目会跳过并报告数量，所有条目均不可用时拒绝更新。节点的 udp 标志不启用 UDP 转发。--use 仅用于 global 模式，刷新时所选节点消失会拒绝更新。select 组在成功重载后保留仍然存在的选择。
 
 
-这是一个可测试的早期版本。Windows x64 和 macOS ARM64 为交叉构建，未签名，未在目标机运行。Linux x64 版用于本地验证。源码为 Ripple.cpp，普通运行不加载第三方库。文件名和配置均区分大小写。
+这是一个可测试的早期版本。Linux x64 版用于本地验证。源码为 Ripple.cpp，普通运行不加载第三方库。文件名和配置均区分大小写。
 
 ## 先试本地代理
 
@@ -128,6 +169,6 @@ cl /std:c++17 /EHsc /O2 /MT Ripple.cpp /Fe:ripple.exe
 g++ -std=c++17 -O2 -pthread Ripple.cpp -o ripple
 ~~~
 
-事件处理采用 poll/WSAPoll 和固定工作线程池。默认 6 个握手线程、1500 条连接上限。系统 DNS 和握手可能暂时占用工作线程。数据转发采用非阻塞套接字和按需分配的缓冲区。未实现 VMess、REALITY、QUIC、gRPC、UDP、DoH、Fake-IP、系统代理开关和 TUI。未验证 24 小时运行稳定性或真实供应商节点兼容性。
+事件处理采用 poll/WSAPoll 和固定工作线程池。默认 6 个握手线程、1500 条连接上限。系统 DNS 和握手可能暂时占用工作线程。数据转发采用非阻塞套接字和按需分配的缓冲区。普通版不含 QUIC。两个版本均未实现 VMess、REALITY、gRPC、UDP、DoH、Fake-IP、系统代理开关和 TUI。未验证 24 小时运行稳定性或真实供应商节点兼容性。
 
 在 Linux 仓库目录执行 bash check.sh。完整测试另外需要 Python 3、cryptography、OpenSSL 开发头文件、openssl 和 curl，文件描述符限制建议至少 8192。测试专用编译开关会使用 OpenSSL 代替系统加密接口，并用本地数据报套接字代替 TUN 设备。这些开关没有用于发布程序。bash san.sh 运行 ASan 和 UBSan，因当前容器的 ptrace 限制关闭泄漏检查。
