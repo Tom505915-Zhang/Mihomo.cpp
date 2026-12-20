@@ -19,19 +19,20 @@ with tempfile.TemporaryDirectory() as tmp:
 
     link = f'tuic://{uid}:SECRET@node.test:443'
     hy = 'hy2://SECRET@node.test:443'
-    result = run(base64.b64encode(f"""{hy}?insecure=0#safe
-{link}?allowInsecure=false#safe2
-{hy}?insecure=1&insecure=0&obfs=bad#SECRET
+    result = run(base64.b64encode(f"""{hy}?fastopen=0&insecure=1#safe
+{link}?allow_insecure=true#safe2
+{hy}?insecure=1&allowInsecure=0&obfs=bad#SECRET
 {link}?allow_insecure=1&congestion_control=bad&udp_relay_mode=bad&alpn=h2#SECRET
-{link}?allowInsecure=true&foo%0ASECRET=value#SECRET
+{link}?allowInsecure=invalid&foo%0ASECRET=value#SECRET
 {link}?sni=x&sni=y#SECRET
+{hy}?fastopen=bogus#SECRET
 tuic://SECRET:SECRET@node.test:443#SECRET
 """.encode()))
     assert result.returncode == 0 and result.stdout.splitlines() == ['hysteria2\tsafe', 'tuic\tsafe2'], result
-    for reason in ['Hysteria2 (insecure', 'obfs requires', 'obfs-password missing',
-                   'allow_insecure unsupported', 'congestion_control', 'udp_relay_mode',
-                   'alpn requires', 'allowInsecure must', 'sni duplicate', 'uuid missing',
-                   'Skipped 5']:
+    for reason in ['insecure ignored', 'duplicate certificate flags', 'obfs requires', 'obfs-password missing',
+                   'allow_insecure ignored', 'congestion_control', 'udp_relay_mode',
+                   'alpn requires', 'allowInsecure expects', 'sni duplicate', 'uuid missing',
+                   'fastopen expects', 'Skipped 6']:
         assert reason in result.stderr, result.stderr
     print(result.stderr)
     result = run(b"""proxies:

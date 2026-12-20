@@ -663,11 +663,13 @@ void subscription(Config &c, string data) {
     if (data.substr(0, 3) == "\xef\xbb\xbf")
         data.erase(0, 3);
     int skipped = 0;
-    map<string,int> rejected;
+    map<string,int> rejected, notices;
     string category;
     QuicIssues issues;
     auto before = c.nodes.size();
     auto finish = [&] {
+        for (auto &entry : notices)
+            cerr << entry.first << ": " << entry.second << " imported\n";
         for (auto &entry : rejected)
             cerr << entry.first << ": " << entry.second << " skipped\n";
         check(c.nodes.size() > before, "subscription contains no usable nodes");
@@ -763,6 +765,8 @@ void subscription(Config &c, string data) {
             f["name"] = hash == s.npos ? "node-" + to_string(count) : unescape(s.substr(hash + 1));
             if (hash != s.npos)
                 s.resize(hash);
+            string certFlag;
+            bool fastOpen = false, seenFastOpen = false, requestedInsecure = false;
             auto q = s.find('?');
             if (q != s.npos) {
                 for (auto item : split(s.substr(q + 1), '&')) {
@@ -781,9 +785,23 @@ void subscription(Config &c, string data) {
                             issues.issue(optionKey(k) + " invalid encoding");
                             continue;
                         }
-                        if (k == "insecure" || k == "allowInsecure") {
-                            if (v != "0" && v != "false")
-                                issues.issue(k + " must be 0 or false (certificate verification required)");
+                        if (k == "insecure" || k == "allowInsecure" || k == "allow_insecure" ||
+                            (k == "fastopen" && type != "tuic")) {
+                            v = lower(v);
+                            bool enabled = v == "1" || v == "true";
+                            if (!enabled && v != "0" && v != "false")
+                                issues.issue(k + " expects 0, 1, false or true");
+                            if (k == "fastopen") {
+                                if (seenFastOpen) issues.issue("fastopen duplicate");
+                                seenFastOpen = true;
+                                fastOpen = enabled;
+                            } else if (!certFlag.empty()) {
+                                issues.issue(certFlag + " and " + k + " duplicate certificate flags");
+                            } else {
+                                certFlag = k;
+                                // Never forward a verification override to the TLS transport.
+                                requestedInsecure = enabled;
+                            }
                         } else if (k == "sni" || k == "alpn" || k == "obfs" || k == "obfs-password" ||
                                    k == "congestion_control" || k == "udp_relay_mode") {
                             auto key = k == "congestion_control" ? "congestion-controller" :
@@ -851,6 +869,10 @@ void subscription(Config &c, string data) {
             auto &node = *one.nodes.begin();
             check(!c.known(node.first));
             c.nodes.insert(node);
+            if (requestedInsecure)
+                ++notices[issues.protocol + " (" + certFlag + " ignored, certificate verification enforced)"];
+            if (fastOpen)
+                ++notices["Hysteria2 (fastopen ignored, normal handshake)"];
         } catch (exception &) {
             if (!issues.protocol.empty()) ++rejected[issues.summary()];
             else if (!category.empty()) ++rejected[category];
@@ -1713,7 +1735,17 @@ struct Flow {
             int port = RippleQUIC(n.type.c_str(), s.authority().c_str(), n.sni.c_str(),
                                   n.id.c_str(), n.pass.c_str(), n.obfs.c_str(),
                                   n.congestion.c_str(), t.authority().c_str(), token.data());
-            check(port > 0, "QUIC connection failed");
+            if (port <= 0) {
+                const char *reason = port == -1 ? "invalid UUID" :
+                    port == -2 ? "client initialization failed" :
+                    port == -4 ? "local relay setup failed" :
+                    port == -5 ? "certificate hostname mismatch" :
+                    port == -6 ? "certificate issuer not trusted" :
+                    port == -7 ? "certificate verification failed" :
+                    port == -8 ? "connection timed out" : "connection failed (cause unknown)";
+                cerr << (n.type + " QUIC: " + reason + "\n");
+                throw runtime_error("QUIC connection failed");
+            }
             auto link = dial({"127.0.0.1", port});
             link.writeAll(token);
             Reader auth{link};

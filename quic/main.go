@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"github.com/gofrs/uuid/v5"
 	hy "github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing-quic/tuic"
@@ -115,6 +117,20 @@ func RippleQUIC(kind, server, sni, id, pass, obfs, cc, addr *C.char, token unsaf
 	if err != nil {
 		cl.CloseWithError(err)
 		cancel()
+		var hostname x509.HostnameError
+		var issuer x509.UnknownAuthorityError
+		var invalid *tls.CertificateVerificationError
+		var netErr net.Error
+		switch {
+		case errors.As(err, &hostname):
+			return -5
+		case errors.As(err, &issuer):
+			return -6
+		case errors.As(err, &invalid):
+			return -7
+		case errors.As(err, &netErr) && netErr.Timeout():
+			return -8
+		}
 		return -3
 	}
 	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
