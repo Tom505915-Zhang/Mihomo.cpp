@@ -1743,7 +1743,7 @@ struct Flow {
                     port == -6 ? "certificate issuer not trusted" :
                     port == -7 ? "certificate verification failed" :
                     port == -8 ? "connection timed out" : "connection failed (cause unknown)";
-                cerr << (n.type + " QUIC: " + reason + "\n");
+                if (port != -3 || n.type != "hysteria2") cerr << (n.type + " QUIC: " + reason + "\n");
                 throw runtime_error("QUIC connection failed");
             }
             auto link = dial({"127.0.0.1", port});

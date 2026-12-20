@@ -95,6 +95,7 @@ func RippleQUIC(kind, server, sni, id, pass, obfs, cc, addr *C.char, token unsaf
 	cfg := &config{&tls.Config{ServerName: C.GoString(sni), MinVersion: tls.VersionTLS13, NextProtos: []string{"h3"}}, 10 * time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
 	var cl client
+	var trace *hyTrace
 	var err error
 	target := M.ParseSocksaddr(C.GoString(server))
 	if C.GoString(kind) == "tuic" {
@@ -105,15 +106,22 @@ func RippleQUIC(kind, server, sni, id, pass, obfs, cc, addr *C.char, token unsaf
 		}
 		cl, err = tuic.NewClient(tuic.ClientOptions{Context: ctx, Dialer: N.SystemDialer, ServerAddress: target, TLSConfig: cfg, UUID: u, Password: C.GoString(pass), CongestionControl: C.GoString(cc)})
 	} else {
-		cl, err = hy.NewClient(hy.ClientOptions{Context: ctx, Dialer: N.SystemDialer, Logger: logger.NOP(), ServerAddress: target, TLSConfig: cfg, Password: C.GoString(pass), SalamanderPassword: C.GoString(obfs), UDPDisabled: true})
+		trace = newTrace(cfg)
+		cl, err = hy.NewClient(hy.ClientOptions{Context: ctx, Dialer: tracedDialer{N.SystemDialer, trace}, Logger: logger.NOP(), ServerAddress: target, TLSConfig: &tracedTLS{cfg, trace}, Password: C.GoString(pass), SalamanderPassword: C.GoString(obfs), UDPDisabled: true})
 	}
 	if err != nil {
 		cancel()
+		if trace != nil {
+			trace.report(err)
+		}
 		return -2
 	}
 	deadline, stop := context.WithTimeout(ctx, 12*time.Second)
 	defer stop()
 	remote, err := cl.DialConn(deadline, M.ParseSocksaddr(C.GoString(addr)))
+	if trace != nil {
+		trace.report(err)
+	}
 	if err != nil {
 		cl.CloseWithError(err)
 		cancel()

@@ -17,6 +17,13 @@ remote.yaml 需要提前设置 RIPPLE_URL，方法见下方。已有本地订阅
 
 使用 `./ripple-quic local.yaml --list >/dev/null` 仅查看标准错误中的导入诊断。按协议和原因组合统计，每个被拒条目只计一次。URI 的 `insecure`、`allowInsecure`、`allow_insecure` 为同一开关，重复指定会拒绝。上述开关和 Hysteria2 的 `fastopen` 接受 `0/1` 或 `false/true`。请求跳过校验或启用快速打开时，程序会提示并忽略该请求，仍使用正常握手和证书验证。YAML 的 `skip-cert-verify` 只接受 `false`。未知参数会标出字段名，重复的拥塞控制或 UDP 转发模式字段也会拒绝。列表阶段不发起节点握手。用 `./ripple-quic local.yaml --use "节点名"` 启动后，在另一终端执行 `curl --noproxy "" -x http://127.0.0.1:7890 --max-time 20 https://ipinfo.io/json` 触发连接。首个终端会报告主机名不匹配、签发机构不受信、其他证书错误或连接超时。未能归类的连接失败不能据此判定为协议错误。构建后用 `python3 quic/options_test.py` 离线验证。
 
+Hysteria2 连接失败时自动向标准错误输出一行阶段诊断。用 `RIPPLE_QUIC_DEBUG=1 ./ripple-quic local.yaml --use "节点名"` 也记录成功连接。每行带进程内连接编号和耗时。诊断不输出地址、凭据、请求头、证书内容或服务端自由文本。
+
+- DNS 的 `ip-literal` 表示直接使用 IP。UDP 的 `socket-connected` 只表示本地套接字已连接，不能证明对端有响应。
+- QUIC 的 `started` 表示已发起握手，`complete` 表示握手完成。TLS 的 `verified` 表示证书链及主机名已通过校验。`not-observed` 表示没有观察到结果。
+- HTTP3-auth 的 `accepted(233)` 表示服务端接受认证。`rejected(404)` 表示返回了非成功状态，单凭这个状态不能断定密码错误。握手超时也不能证明认证失败。
+- error 尽可能保留系统错误号、QUIC 传输层或应用层错误码、HTTP/3 错误码和超时类型。无法分类时只记录底层错误类型。
+
 使用 TLS 1.3 和 h3，验证系统信任链及主机名。需要自签名证书、跳过验证、端口跳跃或特殊 ALPN 的条目不适用。不要通过删除原有安全参数来强行导入节点。可用的简化配置如下，替换为自己的节点后再连接。
 
 ~~~yaml
