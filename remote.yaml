@@ -1,0 +1,9 @@
+mixed-port: 7890
+mode: global
+global: Proxy
+subscription-url: $RIPPLE_URL
+subscription-interval: 3600
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: ["*"]

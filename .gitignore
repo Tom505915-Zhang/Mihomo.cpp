@@ -1,0 +1,15 @@
+/ripple
+/ripple-mac
+/ripple-quic
+/asan
+/tun-test
+/ss-test
+*.exe
+*.a
+*.o
+*.pdb
+*.lib
+/quic/ripple.h
+/local.yaml
+*.private.yaml
+*.private.txt

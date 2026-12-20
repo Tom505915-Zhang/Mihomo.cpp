@@ -1,0 +1,31 @@
+name: QUIC build
+on:
+  push:
+    paths:
+      - Ripple.cpp
+      - quic/**
+      - build-quic.sh
+      - .github/workflows/quic.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: quic/go.mod
+          cache-dependency-path: quic/go.sum
+      - run: sh build-quic.sh
+      - run: python3 tests.py ./ripple-quic
+      - if: runner.os == 'Linux'
+        run: cd quic && go test -buildvcs=false -count=1 -v .
