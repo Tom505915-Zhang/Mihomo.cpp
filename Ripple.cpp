@@ -450,7 +450,33 @@ pair<string, string> field(string s) {
     check(i > 0 && i != s.npos, "expected key/value");
     return {trim(s.substr(0, i)), scalar(s.substr(i + 1))};
 }
-void addItem(Config &c, string sec, Fields f) {
+// Never include option values, raw links or exception text in feed diagnostics.
+string optionKey(const string &k) {
+    if (k.empty() || k.size() > 40 ||
+        k.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != string::npos)
+        return "<redacted>";
+    return k;
+}
+struct QuicIssues {
+    string protocol, stage;
+    set<string> reasons;
+    void start(const string &type) {
+        protocol = type == "tuic" ? "TUIC" :
+                   type == "hy2" || type == "hysteria2" ? "Hysteria2" : "";
+        stage = "name invalid or duplicate";
+        reasons.clear();
+    }
+    void issue(const string &reason) {
+        if (reasons.size() < 12) reasons.insert(reason);
+        else reasons.insert("additional errors");
+    }
+    string summary() const {
+        string out;
+        for (const auto &r : reasons) out += (out.empty() ? "" : ", ") + r;
+        return protocol + " (" + (out.empty() ? stage : out) + ")";
+    }
+};
+void addItem(Config &c, string sec, Fields f, QuicIssues *feed = nullptr) {
     auto get = [&](string k) {
         string v = f[k];
         f.erase(k);
@@ -459,37 +485,47 @@ void addItem(Config &c, string sec, Fields f) {
     string n = get("name"), t = get("type");
     check(!n.empty() && n != "*" && !c.known(n), "invalid or duplicate name");
     if (sec == "proxies") {
+        if (feed) feed->stage = "server or port invalid";
         Node a{t, {validHost(get("server")), num(get("port"))}, "", "", "", "", "", ""};
         if (t == "hysteria2" || t == "hy2" || t == "tuic") {
 #ifndef RIPPLE_QUIC
+            if (feed) feed->issue("build with RIPPLE_QUIC");
             throw runtime_error("requires a RIPPLE_QUIC build");
 #else
+            QuicIssues local;
+            auto &errors = feed ? *feed : local;
             if (t == "hy2") a.type = "hysteria2";
-            a.sni = f.count("sni") ? validHost(get("sni")) : a.server.host;
+            try { a.sni = f.count("sni") ? validHost(get("sni")) : a.server.host; }
+            catch (const runtime_error &) { errors.issue("sni invalid hostname"); }
             a.pass = get("password");
-            check(!a.pass.empty(), "missing QUIC password");
+            if (a.pass.empty()) errors.issue("password missing");
             if (f.count("alpn")) {
                 auto alpn = get("alpn");
-                check(alpn == "h3" || alpn == "[h3]", "only h3 ALPN supported");
+                if (alpn != "h3" && alpn != "[h3]") errors.issue("alpn requires h3");
             }
-            if (f.count("skip-cert-verify"))
-                check(get("skip-cert-verify") == "false", "certificate validation required");
+            if (f.count("skip-cert-verify") && get("skip-cert-verify") != "false")
+                errors.issue("skip-cert-verify must be false");
             if (t == "tuic") {
                 a.id = get("uuid");
-                uuid(a.id);
+                try { uuid(a.id); }
+                catch (const runtime_error &) { errors.issue("uuid missing or invalid"); }
                 a.congestion = get("congestion-controller");
-                check(a.congestion.empty() || a.congestion == "bbr" ||
-                      a.congestion == "cubic" || a.congestion == "new_reno", "invalid congestion");
+                if (!a.congestion.empty() && a.congestion != "bbr" &&
+                    a.congestion != "cubic" && a.congestion != "new_reno")
+                    errors.issue("congestion_control/congestion-controller expects bbr, cubic or new_reno");
                 if (f.count("udp-relay-mode")) {
                     auto mode = get("udp-relay-mode");
-                    check(mode == "native" || mode == "quic");
+                    if (mode != "native" && mode != "quic")
+                        errors.issue("udp_relay_mode/udp-relay-mode expects native or quic");
                 }
             } else if (f.count("obfs")) {
-                check(get("obfs") == "salamander", "unsupported obfs");
+                if (get("obfs") != "salamander") errors.issue("obfs requires salamander");
                 a.obfs = get("obfs-password");
-                check(!a.obfs.empty(), "missing obfs password");
+                if (a.obfs.empty()) errors.issue("obfs-password missing");
             }
-            check(f.empty(), "unsupported QUIC option");
+            for (const auto &kv : f) errors.issue(optionKey(kv.first) + " unsupported");
+            if (!errors.reasons.empty()) throw runtime_error(errors.summary());
+            errors.stage = "name duplicate";
             c.nodes[n] = std::move(a);
             return;
 #endif
@@ -629,6 +665,7 @@ void subscription(Config &c, string data) {
     int skipped = 0;
     map<string,int> rejected;
     string category;
+    QuicIssues issues;
     auto before = c.nodes.size();
     auto finish = [&] {
         for (auto &entry : rejected)
@@ -645,6 +682,7 @@ void subscription(Config &c, string data) {
         auto flush = [&] {
             if (block.empty())
                 return;
+            issues.start("");
             try {
                 check(c.nodes.size() < 4096);
                 Fields fields;
@@ -661,19 +699,23 @@ void subscription(Config &c, string data) {
                     for (auto &x : split(item, '\n'))
                         if (!x.empty())
                             put(x);
+                issues.start(fields["type"]);
                 if (fields.count("udp")) {
+                    issues.stage = "udp expects true or false";
                     check(fields["udp"] == "true" || fields["udp"] == "false");
                     fields.erase("udp");
                 }
                 if (fields.count("skip-cert-verify") && fields["skip-cert-verify"] == "false")
                     fields.erase("skip-cert-verify");
+                issues.stage = "name invalid or duplicate";
                 check(fields["name"].find_first_of("\r\n\t\x1b") == string::npos);
                 Config one;
-                addItem(one, "proxies", fields);
+                addItem(one, "proxies", fields, &issues);
                 auto &node = *one.nodes.begin();
                 check(!c.known(node.first));
                 c.nodes.insert(node);
             } catch (exception &) {
+                if (!issues.protocol.empty()) ++rejected[issues.summary()];
                 ++skipped;
             }
             block.clear();
@@ -706,19 +748,14 @@ void subscription(Config &c, string data) {
             continue;
         try {
             category.clear();
+            issues.start("");
             check(++count <= 4096 && line.size() < 16384 && line.find('\0') == line.npos);
             auto p = line.find("://");
             check(p != line.npos);
             string type = lower(line.substr(0, p)), s = line.substr(p + 3);
-            bool quic = type == "hy2" || type == "hysteria2" || type == "tuic";
-            if (quic) {
-                category = type == "tuic" ? "TUIC" : "Hysteria2";
-#ifndef RIPPLE_QUIC
-                category += " (build with RIPPLE_QUIC)";
-#else
-                category += " (invalid or unsupported options)";
-#endif
-            } else if (type == "vless" && s.find("security=reality") != s.npos)
+            issues.start(type);
+            bool quic = !issues.protocol.empty();
+            if (!quic && type == "vless" && s.find("security=reality") != s.npos)
                 category = "VLESS REALITY (unsupported)";
             Fields f;
             f["type"] = type;
@@ -732,20 +769,32 @@ void subscription(Config &c, string data) {
                     if (item.empty())
                         continue;
                     auto e = item.find('=');
+                    if (quic) {
+                        auto k = item.substr(0, e);
+                        if (e == item.npos) {
+                            issues.issue("malformed query parameter");
+                            continue;
+                        }
+                        string v;
+                        try { v = unescape(item.substr(e + 1)); }
+                        catch (const runtime_error &) {
+                            issues.issue(optionKey(k) + " invalid encoding");
+                            continue;
+                        }
+                        if (k == "insecure" || k == "allowInsecure") {
+                            if (v != "0" && v != "false")
+                                issues.issue(k + " must be 0 or false (certificate verification required)");
+                        } else if (k == "sni" || k == "alpn" || k == "obfs" || k == "obfs-password" ||
+                                   k == "congestion_control" || k == "udp_relay_mode") {
+                            auto key = k == "congestion_control" ? "congestion-controller" :
+                                       k == "udp_relay_mode" ? "udp-relay-mode" : k;
+                            if (!f.emplace(key, v).second) issues.issue(k + " duplicate");
+                        } else issues.issue(optionKey(k) + " unsupported");
+                        continue;
+                    }
                     check(e != item.npos);
                     auto k = item.substr(0, e), v = unescape(item.substr(e + 1));
-                    if (quic) {
-                        if (k == "insecure" || k == "allowInsecure") {
-                            if (v != "0" && v != "false") {
-                                category = "QUIC (certificate verification required)";
-                                throw runtime_error("insecure");
-                            }
-                        } else if (k == "sni" || k == "alpn" || k == "obfs" || k == "obfs-password")
-                            check(f.emplace(k, v).second);
-                        else if (k == "congestion_control" || k == "udp_relay_mode")
-                            f[k == "congestion_control" ? "congestion-controller" : "udp-relay-mode"] = v;
-                        else throw runtime_error("unsupported QUIC option");
-                    } else if (k == "type")
+                    if (k == "type")
                         f["network"] = v;
                     else if (k == "path")
                         f["path"] = v;
@@ -770,11 +819,14 @@ void subscription(Config &c, string data) {
             if (type == "ss" && s.find('@') == s.npos)
                 s = b64(s, true);
             auto at = s.rfind('@');
+            issues.stage = "credentials invalid encoding";
             string id = at == s.npos ? "" : unescape(s.substr(0, at));
+            issues.stage = "server or port invalid";
             auto t = parseTarget(at == s.npos ? s : s.substr(at + 1));
             f["server"] = t.host;
             f["port"] = to_string(t.port);
             if (type == "tuic") {
+                issues.stage = "expected uuid and password";
                 auto colon = id.find(':');
                 check(colon != id.npos);
                 f["uuid"] = id.substr(0, colon);
@@ -794,12 +846,14 @@ void subscription(Config &c, string data) {
                 f["password"] = id.substr(colon + 1);
             }
             Config one;
-            addItem(one, "proxies", f);
+            issues.stage = "name invalid or duplicate";
+            addItem(one, "proxies", f, &issues);
             auto &node = *one.nodes.begin();
             check(!c.known(node.first));
             c.nodes.insert(node);
         } catch (exception &) {
-            if (!category.empty()) ++rejected[category];
+            if (!issues.protocol.empty()) ++rejected[issues.summary()];
+            else if (!category.empty()) ++rejected[category];
             ++skipped;
         }
     }

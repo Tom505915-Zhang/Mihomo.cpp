@@ -15,6 +15,8 @@ remote.yaml 需要提前设置 RIPPLE_URL，方法见下方。已有本地订阅
 
 增强版支持 Hysteria2（hy2 别名）和 TUIC v5 的 TCP 转发。普通版仍只需 Ripple.cpp。增强版把 quic/main.go 和依赖打成静态库再链接进同一可执行文件，无需另装 Go 运行环境。底层使用 UDP 通信，应用端仍只接受 TCP。每条 TCP 连接单独建立 QUIC 会话，经本机一次性认证的回环连接交给事件循环。当前没有跨连接复用，完整 TCP 半关闭语义也未验证。订阅中的 VLESS REALITY 仍不支持。
 
+使用 `./ripple-quic local.yaml --list >/dev/null` 仅查看标准错误中的导入诊断。按协议和原因组合统计，每个被拒条目只计一次。URI 的 `insecure` 和 `allowInsecure` 只接受 `0` 或 `false`，YAML 的 `skip-cert-verify` 只接受 `false`。未知参数会标出字段名，重复的拥塞控制或 UDP 转发模式字段也会拒绝。此阶段不发起节点握手。构建后用 `python3 quic/options_test.py` 离线验证。
+
 使用 TLS 1.3 和 h3，验证系统信任链及主机名。需要自签名证书、跳过验证、端口跳跃或特殊 ALPN 的条目不适用。不要通过删除原有安全参数来强行导入节点。可用的简化配置如下，替换为自己的节点后再连接。
 
 ~~~yaml
