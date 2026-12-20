@@ -1,0 +1,8 @@
+mixed-port: 7890
+subscription-file: nodes.txt
+mode: global
+global: Proxy
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: ["*"]

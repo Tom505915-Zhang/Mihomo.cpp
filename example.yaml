@@ -1,0 +1,23 @@
+mixed-port: 7890
+allow-lan: false
+mode: rule
+workers: 6
+max-connections: 1500
+tun: false
+# Sample upstream addresses are local. Replace with your own trusted servers.
+proxies:
+  - name: local-socks
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - {name: local-http, type: http, server: 127.0.0.1, port: 8080}
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [local-socks, local-http]
+rules:
+  - DOMAIN-SUFFIX,invalid,REJECT
+  - DOMAIN,localhost,DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - MATCH,Proxy

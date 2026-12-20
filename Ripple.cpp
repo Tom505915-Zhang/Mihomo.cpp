@@ -404,6 +404,7 @@ struct Rule {
 struct Config {
     int port = 7890, workers = 6, limit = 1500, api = 0;
     bool tun = false;
+    int refresh = 0;
     string mode = "rule", global, secret;
     map<string, Node> nodes;
     map<string, Group> groups;
@@ -569,12 +570,89 @@ string unescape(const string &s) {
     }
     return v;
 }
-void subscription(Config &c, const string &path) {
+namespace feed {
+string download(string);
+}
+string readLocal(const string &path) {
     ifstream file(path, ios::binary | ios::ate);
     check(file && file.tellg() >= 0 && file.tellg() < 4194304,
           "cannot open subscription or file too large");
     file.seekg(0);
     string data((istreambuf_iterator<char>(file)), {});
+    return data;
+}
+void subscription(Config &c, string data) {
+    check(data.size() <= 4194304 && data.find('\0') == data.npos, "invalid feed");
+    if (data.substr(0, 3) == "\xef\xbb\xbf")
+        data.erase(0, 3);
+    int skipped = 0;
+    auto before = c.nodes.size();
+    auto finish = [&] {
+        check(c.nodes.size() > before, "subscription contains no usable nodes");
+        if (skipped)
+            cerr << "Skipped " << skipped << " unsupported or invalid subscription entries\n";
+    };
+    if (data.find("proxies:") != data.npos) {
+        istringstream input(data);
+        string line;
+        bool inside = false;
+        string block;
+        auto flush = [&] {
+            if (block.empty())
+                return;
+            try {
+                check(c.nodes.size() < 4096);
+                Fields fields;
+                auto put = [&](string x) {
+                    auto [k, v] = field(x);
+                    check(fields.emplace(k, v).second);
+                };
+                auto item = trim(block);
+                if (item.front() == '{') {
+                    check(item.back() == '}');
+                    for (auto &x : split(item.substr(1, item.size() - 2), ','))
+                        put(x);
+                } else
+                    for (auto &x : split(item, '\n'))
+                        if (!x.empty())
+                            put(x);
+                if (fields.count("udp")) {
+                    check(fields["udp"] == "true" || fields["udp"] == "false");
+                    fields.erase("udp");
+                }
+                if (fields.count("skip-cert-verify") && fields["skip-cert-verify"] == "false")
+                    fields.erase("skip-cert-verify");
+                check(fields["name"].find_first_of("\r\n\t\x1b") == string::npos);
+                Config one;
+                addItem(one, "proxies", fields);
+                auto &node = *one.nodes.begin();
+                check(!c.known(node.first));
+                c.nodes.insert(node);
+            } catch (exception &) {
+                ++skipped;
+            }
+            block.clear();
+        };
+        while (getline(input, line)) {
+            string x = trim(line);
+            if (x.empty() || x.front() == '#')
+                continue;
+            if (!inside) {
+                inside = line.front() == 'p' && x == "proxies:";
+                continue;
+            }
+            if (x.substr(0, 2) == "- ") {
+                flush();
+                block = x.substr(2);
+            } else if (line.front() != ' ')
+                break;
+            else if (!block.empty())
+                block += "\n" + x;
+        }
+        flush();
+        finish();
+        return;
+    }
     if (data.find("://") == data.npos)
         data = b64(data, true);
     int count = 0;
@@ -641,12 +719,16 @@ void subscription(Config &c, const string &path) {
                 f[type == "ss" ? "cipher" : "username"] = id.substr(0, colon);
                 f["password"] = id.substr(colon + 1);
             }
-            addItem(c, "proxies", f);
+            Config one;
+            addItem(one, "proxies", f);
+            auto &node = *one.nodes.begin();
+            check(!c.known(node.first));
+            c.nodes.insert(node);
         } catch (exception &) {
-            throw runtime_error("invalid or unsupported subscription entry " + to_string(count));
+            ++skipped;
         }
     }
-    check(count > 0, "empty subscription");
+    finish();
 }
 
 void rule(Config &c, string s) {
@@ -719,7 +801,16 @@ Config load(string path) {
                     auto pos = path.find_last_of("/\\");
                     if (pos != path.npos && v.size() && v.front() != '/' && v.find(':') == v.npos)
                         v = path.substr(0, pos + 1) + v;
-                    subscription(c, v);
+                    subscription(c, readLocal(v));
+                } else if (k == "subscription-url") {
+                    if (v == "$RIPPLE_URL") {
+                        auto env = getenv("RIPPLE_URL");
+                        check(env && *env, "set RIPPLE_URL");
+                        v = env;
+                    }
+                    subscription(c, feed::download(v));
+                } else if (k == "subscription-interval") {
+                    c.refresh = num(v, 86400, 60);
                 } else if (k == "workers")
                     c.workers = num(v, 64);
                 else if (k == "max-connections")
@@ -783,6 +874,7 @@ Config load(string path) {
             put(s);
         }
         flush();
+        check(!c.refresh || keys.count("subscription-url"), "interval requires subscription-url");
         check(in.eof(), "config read failed");
         check(c.mode == "direct" || c.mode == "global" || c.mode == "rule", "invalid mode");
         if (c.mode == "global")
@@ -882,7 +974,8 @@ struct Reader {
                 data.append(buf, n);
                 return;
             }
-            check(n < 0 && pending(), "EOF");
+            check(n != 0, "EOF");
+            check(pending(), "read failed");
             sock.wait(POLLIN, end);
         }
     }
@@ -1232,6 +1325,105 @@ struct Channel {
 };
 #endif
 } // namespace tls
+
+namespace feed {
+string chunks(const string &s) {
+    string out;
+    for (size_t i = 0;;) {
+        auto j = s.find("\r\n", i);
+        check(j != s.npos && j > i && j - i <= 32);
+        size_t n = 0;
+        for (; i < j && s[i] != ';'; ++i) {
+            auto v = string("0123456789abcdef").find(tolower((unsigned char)s[i]));
+            check(v < 16 && n <= 4194304);
+            n = n * 16 + v;
+        }
+        i = j + 2;
+        check(n <= 4194304 - out.size() && i + n + 2 <= s.size() &&
+              s.compare(i + n, 2, "\r\n") == 0);
+        if (!n)
+            return out;
+        out.append(s, i, n);
+        i += n + 2;
+    }
+}
+string download(string url) {
+    bool secure = url.substr(0, 8) == "https://";
+    check(secure || url.substr(0, 7) == "http://", "expected HTTPS URL");
+    for (unsigned char ch : url)
+        check(ch > 32 && ch != 127 && ch != '#', "invalid subscription URL");
+    auto start = secure ? 8 : 7;
+    auto pos = url.find_first_of("/?", start);
+    auto t = parseTarget(url.substr(start, pos - start), secure ? 443 : 80);
+    check(secure || t.host == "127.0.0.1" || t.host == "::1", "HTTP only allowed on loopback");
+    string resource = pos == url.npos ? "/" : url.substr(pos);
+    if (resource.front() == '?')
+        resource = "/" + resource;
+    auto peer = dial(t);
+    tls::Channel transport;
+    if (secure)
+        transport.start(peer, t.host);
+    string request = "GET " + resource + " HTTP/1.1\r\nHost: " + t.authority() +
+                     "\r\nUser-Agent: clash.meta (Ripple/0.2)\r\nAccept-Encoding: "
+                     "identity\r\nConnection: close\r\n\r\n";
+    peer.writeAll(secure ? transport.encode(request) : request);
+    Reader r{peer};
+    string payload;
+    bool headers = false, chunked = false;
+    size_t length = string::npos;
+    for (;;) {
+        check(Clock::now() < r.end, "subscription timeout");
+        try {
+            r.more();
+        } catch (const runtime_error &e) {
+            if (string(e.what()) == "EOF" && headers)
+                break;
+            throw;
+        }
+        payload += secure ? transport.decode(r.data) : r.data;
+        r.data.clear();
+        check(payload.size() <= 5 * 1024 * 1024, "subscription too large");
+        if (!headers) {
+            auto end = payload.find("\r\n\r\n");
+            if (end == payload.npos) {
+                check(payload.size() < 32768);
+                continue;
+            }
+            istringstream h(payload.substr(0, end));
+            string line;
+            getline(h, line);
+            auto v = split(line, ' ');
+            check(v.size() >= 2 && v[1] == "200",
+                  "subscription must return HTTP 200 without redirects");
+            while (getline(h, line)) {
+                auto [k, value] = field(line);
+                k = lower(k);
+                if (k == "content-length") {
+                    check(length == string::npos);
+                    length = num(value, 4194304);
+                }
+                if (k == "transfer-encoding") {
+                    check(lower(value) == "chunked");
+                    chunked = true;
+                }
+                if (k == "content-encoding")
+                    check(lower(value) == "identity", "compressed feed unavailable");
+            }
+            check(!chunked || length == string::npos);
+            headers = true;
+            payload.erase(0, end + 4);
+        }
+        if (payload.size() >= length)
+            break;
+        if (chunked && payload.size() >= 7 &&
+            payload.compare(payload.size() - 7, 7, "\r\n0\r\n\r\n") == 0)
+            break;
+    }
+    check(headers && (length == string::npos || length == payload.size()),
+          "incomplete subscription");
+    return chunked ? chunks(payload) : payload;
+}
+} // namespace feed
 
 namespace websocket {
 Bytes acceptHash(const Bytes &key) {
@@ -1815,7 +2007,7 @@ atomic<uint64_t> failures{0}, accepted{0}, rr{0};
 mutex confLock, queueLock;
 condition_variable ready;
 shared_ptr<Config> current;
-string path;
+string path, pinned;
 map<string, string> selected;
 struct Job {
     Socket s;
@@ -1828,13 +2020,25 @@ shared_ptr<Config> snapshot() {
     return current;
 }
 void reload() {
+    static mutex updating;
+    lock_guard<mutex> update(updating);
     auto c = make_shared<Config>(load(path));
+    check(pinned.empty() || (c->mode == "global" && c->nodes.count(pinned)),
+          "selected node missing");
     lock_guard<mutex> l(confLock);
     if (current)
         check(current->port == c->port && current->api == c->api &&
                   current->workers == c->workers && current->tun == c->tun,
               "restart required");
-    selected.clear();
+    for (auto i = selected.begin(); i != selected.end();) {
+        auto g = c->groups.find(i->first);
+        if (g == c->groups.end() || g->second.type != "select" ||
+            find(g->second.names.begin(), g->second.names.end(), i->second) ==
+                g->second.names.end())
+            i = selected.erase(i);
+        else
+            ++i;
+    }
     current = c;
 }
 vector<string> choices(const Config &c, string action) {
@@ -1853,6 +2057,20 @@ vector<string> choices(const Config &c, string action) {
     return g.names;
 }
 // Measure a complete HTTP exchange via each candidate. Never probe a built-in direct route.
+void refreshLoop() {
+    while (!stopping) {
+        auto cfg = snapshot();
+        int ticks = cfg->refresh ? cfg->refresh * 4 : 4;
+        while (!stopping && ticks-- && snapshot() == cfg)
+            this_thread::sleep_for(chrono::milliseconds(250));
+        if (!stopping && cfg->refresh && snapshot() == cfg)
+            try {
+                reload();
+            } catch (exception &) {
+                cerr << "Subscription refresh failed, keeping active configuration\n";
+            }
+    }
+}
 void probeLoop() {
     shared_ptr<Config> last;
     map<string, Clock::time_point> due;
@@ -2001,7 +2219,7 @@ void api(Socket &s, shared_ptr<Config> c) {
 }
 void connectFlow(Flow &f, Target t) {
     auto c = snapshot();
-    for (auto &n : choices(*c, c->route(t))) {
+    for (auto &n : choices(*c, pinned.empty() ? c->route(t) : pinned)) {
         if (n == "REJECT")
             break;
         try {
@@ -2102,6 +2320,7 @@ void run() {
     };
     try {
         workers.emplace_back(probeLoop);
+        workers.emplace_back(refreshLoop);
         if (c->tun)
             workers.emplace_back([&] {
                 try {
@@ -2173,7 +2392,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, [](int) { stopping = 1; });
     try {
         if (argc < 2) {
-            cerr << "Ripple CONFIG.yaml [--check | --route HOST:PORT]\n";
+            cerr << "Ripple CONFIG.yaml [--check | --list | --use NODE | --route HOST:PORT]\n";
             return 1;
         }
         core::path = argv[1];
@@ -2187,7 +2406,17 @@ int main(int argc, char **argv) {
             cout << c->route(parseTarget(argv[3])) << "\n";
             return 0;
         }
-        check(argc == 2, "invalid arguments");
+        if (argc == 3 && string(argv[2]) == "--list") {
+            for (auto &[name, node] : c->nodes)
+                cout << node.type << "\t" << name << "\n";
+            return 0;
+        }
+        if (argc == 4 && string(argv[2]) == "--use") {
+            check(c->nodes.count(argv[3]), "unknown node");
+            check(c->mode == "global", "--use requires global mode");
+            core::pinned = argv[3];
+        } else
+            check(argc == 2, "invalid arguments");
         core::run();
     } catch (exception &e) {
         cerr << e.what() << "\n";
